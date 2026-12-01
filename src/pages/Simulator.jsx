@@ -1,17 +1,13 @@
-
 import { useMemo, useState } from 'react';
 import {
-  Calculator,
-  Activity,
-  RotateCcw,
-  Info,
-  TrendingUp,
-  Clock,
-  ShieldCheck,
-  AlertTriangle
+  Calculator, Activity, RotateCcw, Info, TrendingUp,
+  Clock, ShieldCheck, AlertTriangle, Loader2
 } from 'lucide-react';
 
 import ConcentrationChart from '../components/ConcentrationChart';
+import { calculatePharmacokinetics } from '../services/api';
+import { toBackendPayload, fromBackendResponse } from '../utils/adapters';
+
 
 const initialValues = {
   dose: 250,
@@ -26,111 +22,13 @@ const initialValues = {
   duration: 48
 };
 
-function bateman(t, p) {
-  if (t < 0) return 0;
 
-  const { dose, bioavailability: F, volume: Vd,
-    absorption: ka, elimination: ke } = p;
-
-  if (Math.abs(ka - ke) < 1e-9 || ka <= 0 || ke <= 0 || Vd <= 0) {
-    return 0;
-  }
-
-  const factor = (F * dose * ka) / (Vd * (ka - ke));
-
-  return factor * (Math.exp(-ke * t) - Math.exp(-ka * t));
-}
-
-function calculateSimulation(p) {
-  const { absorption: ka, elimination: ke, interval } = p;
-
-  const tMax = Math.log(ka / ke) / (ka - ke);
-
-  const cMax = bateman(tMax, p);
-
-  // Segunda derivada da função de Bateman.
-  const secondDerivative =
-    (p.bioavailability * p.dose * ka) /
-    (p.volume * (ka - ke)) *
-    (
-      ke ** 2 * Math.exp(-ke * tMax) -
-      ka ** 2 * Math.exp(-ka * tMax)
-    );
-
-  // Superposição das doses anteriores.
-  function repeatedConcentration(t) {
-    let total = 0;
-
-    for (let j = 0; j < p.administrations; j++) {
-      const elapsed = t - j * interval;
-
-      if (elapsed >= 0) {
-        total += bateman(elapsed, p);
-      }
-    }
-
-    return total;
-  }
-
-  const totalDuration = Math.max(p.duration, interval);
-  const step = 0.05;
-  const data = [];
-
-  for (let t = 0; t <= totalDuration; t += step) {
-    data.push({
-      time: Number(t.toFixed(2)),
-      concentration: repeatedConcentration(t)
-    });
-  }
-
-  const peak = data.reduce(
-    (max, point) =>
-      point.concentration > max.concentration ? point : max,
-    data[0]
-  );
-
-  const trough = data.reduce(
-    (min, point) =>
-      point.concentration < min.concentration ? point : min,
-    data[0]
-  );
-
-  // Analisa a janela no último intervalo completo de administração.
-  const start = Math.max(
-    0,
-    (p.administrations - 1) * interval
-  );
-
-  const end = start + interval;
-
-  const lastInterval = data.filter(
-    point => point.time >= start && point.time <= end
-  );
-
-  const intervalMin = lastInterval.length
-    ? Math.min(...lastInterval.map(point => point.concentration))
-    : 0;
-
-  const intervalMax = lastInterval.length
-    ? Math.max(...lastInterval.map(point => point.concentration))
-    : 0;
-
-  return {
-    tMax,
-    cMax,
-    secondDerivative,
-    data,
-    peak,
-    trough,
-    intervalMin,
-    intervalMax
-  };
-}
 
 function Simulator() {
   const [values, setValues] = useState(initialValues);
   const [results, setResults] = useState(null);
   const [error, setError] = useState('');
+  const [loading, setLoading] = useState(false);
 
   const updateValue = (field, value) => {
     setValues(previous => ({
@@ -143,15 +41,10 @@ function Simulator() {
     const p = values;
 
     if (
-      p.dose <= 0 ||
-      p.volume <= 0 ||
-      p.absorption <= 0 ||
-      p.elimination <= 0 ||
-      p.interval <= 0 ||
-      p.administrations < 1 ||
-      p.duration <= 0 ||
-      p.bioavailability <= 0 ||
-      p.bioavailability > 1
+      p.dose <= 0 || p.volume <= 0 || p.absorption <= 0 ||
+      p.elimination <= 0 || p.interval <= 0 ||
+      p.administrations < 1 || p.administrations > 100 ||
+      p.duration <= 0 || p.bioavailability <= 0 || p.bioavailability > 1
     ) {
       return 'Verifique os parâmetros: valores positivos e biodisponibilidade entre 0 e 1.';
     }
@@ -164,10 +57,14 @@ function Simulator() {
       return 'O limite tóxico deve ser maior que o limite eficaz.';
     }
 
+    if (p.duration < (p.administrations - 1) * p.interval) {
+      return 'A duração deve incluir todas as administrações.';
+    }
+
     return '';
   }, [values]);
 
-  const handleCalculate = () => {
+    const handleCalculate = async () => {
     if (validationError) {
       setError(validationError);
       setResults(null);
@@ -175,14 +72,29 @@ function Simulator() {
     }
 
     setError('');
+    setLoading(true);
 
-    const calculation = calculateSimulation(values);
+    try {
+      const payload = toBackendPayload(values);
+      const response = await calculatePharmacokinetics(payload);
+      const adapted = fromBackendResponse(response, values);
 
-    setResults({
-      ...calculation,
-      createdAt: new Date().toLocaleString('pt-BR'),
-      parameters: { ...values }
-    });
+      setResults({
+        ...adapted,
+        createdAt: new Date().toLocaleString('pt-BR'),
+        parameters: { ...values }
+      });
+    } catch (err) {
+      // FastAPI devolve { detail: "..." } em HTTPException
+      const detail =
+        err?.response?.data?.detail ||
+        err?.message ||
+        'Erro ao simular no servidor.';
+      setError(detail);
+      setResults(null);
+    } finally {
+      setLoading(false);
+    }
   };
 
   const handleReset = () => {
